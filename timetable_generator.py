@@ -229,6 +229,7 @@ def export_despu_timetable_excel(
     header_font = Font(bold=True, size=12)
     break_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
     head_fill = PatternFill(start_color="DCE9E1", end_color="DCE9E1", fill_type="solid")
+    lab_fill = PatternFill(start_color="EEF6FF", end_color="EEF6FF", fill_type="solid")
 
     ws.merge_cells("A1:B1")
     ws["A1"] = f"Academic Year: {academic_year}"
@@ -267,7 +268,8 @@ def export_despu_timetable_excel(
         cell.border = border
 
     start_row = 6
-    for r_offset, row_vals in enumerate(tt_df.itertuples(index=False)):
+    rows_list = list(tt_df.itertuples(index=False))
+    for r_offset, row_vals in enumerate(rows_list):
         excel_r = start_row + r_offset
         is_break = str(row_vals[2]).strip().lower() == "break"
 
@@ -283,11 +285,35 @@ def export_despu_timetable_excel(
             ws.merge_cells(start_row=excel_r, start_column=3, end_row=excel_r, end_column=len(headers))
             ws.cell(row=excel_r, column=3, value="Break").alignment = center
 
-    widths = [11, 20, 26, 26, 26, 26, 26, 26]
+    # Vertically merge consecutive identical 2-hour lab blocks (Day columns = 3..len(headers))
+    for col_idx in range(3, len(headers) + 1):
+        r = start_row
+        end_row = start_row + len(rows_list) - 1
+        while r < end_row:
+            val_curr = str(ws.cell(row=r, column=col_idx).value or "").strip()
+            val_next = str(ws.cell(row=r + 1, column=col_idx).value or "").strip()
+            if val_curr and val_curr.lower() != "break" and val_curr == val_next:
+                ws.merge_cells(start_row=r, start_column=col_idx, end_row=r + 1, end_column=col_idx)
+                top_cell = ws.cell(row=r, column=col_idx)
+                top_cell.alignment = center
+                top_cell.fill = lab_fill
+                r += 2
+            else:
+                r += 1
+
+    # Wider columns and taller rows so nothing gets clipped
+    widths = [11, 20, 30, 30, 30, 30, 30, 30]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + i)].width = w
     for r in range(6, 14):
-        ws.row_dimensions[r].height = 38
+        ws.row_dimensions[r].height = 48
+
+    # Print cleanly on 1 Landscape A4 page
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
 
     buf = io.BytesIO()
     wb.save(buf)
