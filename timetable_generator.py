@@ -1,14 +1,171 @@
 import io
 import json
 import re
+import sqlite3
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 from PIL import Image
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
+DEFAULT_DB_PATH = "timetable_bookings.db"
 
+TIME_SLOTS = [
+    "8.30 am - 9.30 am",
+    "9.30 am - 10.30 am",
+    "10:30 am - 11:30 am",
+    "11.30 am - 12.30 pm",
+    "12.30 pm - 1.30 pm",
+    "1.30 pm - 2.30 pm",
+    "2.30 pm - 3.30 pm",
+    "3.30 pm - 4.30 pm",
+]
+
+PERIOD_NUMS = [1, 2, "-", 3, 4, 5, 6, 7]
+
+
+# ----------------------------------------------------
+# 1. SQLITE BOOKING PERSISTENCE
+# ----------------------------------------------------
+def init_bookings_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    """Creates the booked_slots table if it doesn't exist."""
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS booked_slots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            academic_year TEXT,
+            program_div TEXT,
+            day TEXT,
+            time_slot TEXT,
+            room_or_lab TEXT,
+            slot_type TEXT,
+            subject TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def load_existing_bookings(
+    db_path: str = DEFAULT_DB_PATH,
+) -> Tuple[set, set, set]:
+    """
+    Loads all locked slots from SQLite and returns:
+      (busy_rooms, busy_labs, busy_classes)
+    """
+    init_bookings_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT day, time_slot, room_or_lab, slot_type, program_div FROM booked_slots"
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    busy_rooms, busy_labs, busy_classes = set(), set(), set()
+    for day, slot, room, stype, prog in rows:
+        busy_classes.add((day, slot, prog))
+        if room:
+            if stype == "Lab":
+                busy_labs.add((day, slot, room))
+            else:
+                busy_rooms.add((day, slot, room))
+
+    return busy_rooms, busy_labs, busy_classes
+
+
+def save_bookings_to_sqlite(
+    booking_records: List[Dict[str, Any]],
+    db_path: str = DEFAULT_DB_PATH,
+) -> int:
+    """
+    Saves confirmed booking records into SQLite so future batches avoid them.
+    Each record: {academic_year, program_div, day, time_slot, room_or_lab, slot_type, subject}
+    """
+    if not booking_records:
+        return 0
+    init_bookings_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.executemany(
+        """
+        INSERT INTO booked_slots
+            (academic_year, program_div, day, time_slot, room_or_lab, slot_type, subject)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                str(r.get("academic_year", "2026-27")),
+                str(r.get("program_div", "")),
+                str(r.get("day", "")),
+                str(r.get("time_slot", "")),
+                str(r.get("room_or_lab", "")),
+                str(r.get("slot_type", "Theory")),
+                str(r.get("subject", "")),
+            )
+            for r in booking_records
+        ],
+    )
+    conn.commit()
+    count = cur.rowcount
+    conn.close()
+    return count
+
+
+def get_all_bookings_df(db_path: str = DEFAULT_DB_PATH) -> pd.DataFrame:
+    """Returns all locked room/lab bookings as a DataFrame."""
+    init_bookings_db(db_path)
+    conn = sqlite3.connect(db_path)
+    df = pd.read_sql_query(
+        """
+        SELECT academic_year AS 'Academic Year',
+               program_div AS 'Program / Div',
+               day AS 'Day',
+               time_slot AS 'Time Slot',
+               room_or_lab AS 'Room / Lab',
+               slot_type AS 'Type',
+               subject AS 'Subject'
+        FROM booked_slots
+        ORDER BY program_div, day, time_slot
+        """,
+        conn,
+    )
+    conn.close()
+    return df
+
+
+def delete_program_bookings(
+    program_div: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> int:
+    """Deletes saved bookings for ONE specific course/semester."""
+    init_bookings_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM booked_slots WHERE program_div = ?", (program_div,))
+    deleted = cur.rowcount
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def clear_all_bookings(db_path: str = DEFAULT_DB_PATH) -> None:
+    """Wipes ALL saved timetable bookings (use at end of semester / academic year)."""
+    init_bookings_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM booked_slots")
+    conn.commit()
+    conn.close()
+
+
+# ----------------------------------------------------
+# 2. GEMINI VISION EXTRACTION
+# ----------------------------------------------------
 def _extract_json(raw_text: str) -> Dict[str, Any]:
     """Safely extracts JSON from Gemini Vision output."""
     text = raw_text.strip()
@@ -74,7 +231,7 @@ Return ONLY valid JSON matching this exact schema:
     last_error = None
 
     for model_name in models_to_try:
-        for _ in range(2):
+        for attempt in range(3):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -85,8 +242,9 @@ Return ONLY valid JSON matching this exact schema:
                 break
             except Exception as err:
                 last_error = err
-                if "503" in str(err) or "UNAVAILABLE" in str(err):
-                    time.sleep(2)
+                err_str = str(err)
+                if any(k in err_str for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+                    time.sleep(2 * (attempt + 1))
                     continue
                 break
         if raw_response_text:
@@ -98,129 +256,268 @@ Return ONLY valid JSON matching this exact schema:
     return _extract_json(raw_response_text)
 
 
-def generate_weekly_timetable(
+# ----------------------------------------------------
+# 3. CONFLICT-FREE MULTI-COURSE SCHEDULER
+# ----------------------------------------------------
+def generate_multi_course_timetables(
     courses_df: pd.DataFrame,
-    days: List[str] = None,
-    batches: List[str] = None,
-    theory_rooms: List[str] = None,
-    lab_rooms: List[str] = None,
-) -> pd.DataFrame:
+    days: Optional[List[str]] = None,
+    batches: Optional[List[str]] = None,
+    theory_rooms: Optional[List[str]] = None,
+    lab_rooms: Optional[List[str]] = None,
+    academic_year: str = "2026-27",
+    use_existing_bookings: bool = True,
+    db_path: str = DEFAULT_DB_PATH,
+) -> Tuple[Dict[str, pd.DataFrame], List[Dict[str, Any]], List[str]]:
     """
-    Generates a DESPU ACAD/DI/19-style Monday–Saturday timetable:
-    - Practical hours -> 2-hour consecutive lab blocks across batches & labs.
-    - Theory & Tutorial hours -> 1-hour slots spread evenly across days.
-    - Electives -> parallel room notation (e.g., Math 402 / PP 501).
-    - Break fixed at 10:30 am - 11:30 am.
+    Generates conflict-free Monday-Saturday timetables for one or multiple programs/divisions.
+    Expects a 'Program / Div' column (defaults to 'MCA Sem-I' if missing).
+
+    Returns:
+      - timetables_by_program: {program_div: formatted_df}
+      - pending_bookings: list of slot dicts ready to save via save_bookings_to_sqlite()
+      - unplaced_warnings: list of human-readable messages for any hours that couldn't fit
     """
     if days is None:
         days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-    if batches is None or not batches:
+    if not batches:
         batches = ["B1", "B2", "B3"]
-    if theory_rooms is None or not theory_rooms:
+    if not theory_rooms:
         theory_rooms = ["501", "402"]
-    if lab_rooms is None or not lab_rooms:
+    if not lab_rooms:
         lab_rooms = ["206", "204", "301"]
 
-    time_slots = [
-        "8.30 am - 9.30 am",
-        "9.30 am - 10.30 am",
-        "10:30 am - 11:30 am",
-        "11.30 am - 12.30 pm",
-        "12.30 pm - 1.30 pm",
-        "1.30 pm - 2.30 pm",
-        "2.30 pm - 3.30 pm",
-        "3.30 pm - 4.30 pm",
-    ]
+    df_work = courses_df.copy()
+    if "Program / Div" not in df_work.columns:
+        df_work["Program / Div"] = "MCA / A Sem-I"
 
-    grid = {day: ["" for _ in time_slots] for day in days}
-    for day in days:
-        grid[day][2] = "Break"
+    if use_existing_bookings:
+        busy_rooms, busy_labs, busy_classes = load_existing_bookings(db_path)
+    else:
+        busy_rooms, busy_labs, busy_classes = set(), set(), set()
 
-    lab_courses = []
-    theory_sessions = []
+    pending_bookings: List[Dict[str, Any]] = []
+    unplaced_warnings: List[str] = []
+    timetables_by_program: Dict[str, pd.DataFrame] = {}
 
-    for _, row in courses_df.iterrows():
-        label = str(row.get("Short Label") or row.get("Course Name") or "Course").strip()
-        theory_hrs = int(row.get("Theory Hrs", 0) or 0)
-        tut_hrs = int(row.get("Tutorial Hrs", 0) or 0)
-        prac_hrs = int(row.get("Practical Hrs", 0) or 0)
-        is_elec = bool(row.get("Is Elective", False))
-
-        for _ in range(prac_hrs // 2):
-            lab_courses.append(label)
-        if prac_hrs % 2 == 1:
-            theory_sessions.append(f"{label} (Lab 1 hr)")
-
-        if is_elec and "/" in label:
-            parts = [p.strip() for p in label.split("/") if p.strip()]
-            formatted_elec = " / ".join(
-                f"{p} {theory_rooms[i % len(theory_rooms)]}" for i, p in enumerate(parts[:2])
-            )
-            for _ in range(theory_hrs + tut_hrs):
-                theory_sessions.append(formatted_elec)
-        else:
-            for _ in range(theory_hrs + tut_hrs):
-                theory_sessions.append(label)
-
-    lab_blocks = []
-    i = 0
-    while i < len(lab_courses):
-        c1 = lab_courses[i]
-        r1 = lab_rooms[0]
-        r2 = lab_rooms[1 % len(lab_rooms)]
-        if i + 1 < len(lab_courses) and len(batches) >= 3:
-            c2 = lab_courses[i + 1]
-            b1, b2, b3 = batches[0], batches[1], batches[2]
-            lab_blocks.append(f"{c1} ({b1}) & {c1} ({b2}) {r1} / {c2} ({b3}) {r2}")
-            i += 2
-        else:
-            lab_blocks.append(f"{c1} ({'/'.join(batches[:2])}) {r1}")
-            i += 1
+    programs = [str(p).strip() for p in df_work["Program / Div"].dropna().unique() if str(p).strip()]
 
     lab_pairs = [(0, 1), (6, 7), (3, 4)]
-    placed = 0
-    for day in days:
-        for s1, s2 in lab_pairs:
-            if placed >= len(lab_blocks):
-                break
-            if grid[day][s1] == "" and grid[day][s2] == "":
-                grid[day][s1] = lab_blocks[placed]
-                grid[day][s2] = lab_blocks[placed]
-                placed += 1
-                break
+    theory_slot_order = [3, 4, 5, 6, 7, 0, 1]
 
-    theory_slots = [3, 4, 5, 6, 7, 0, 1]
-    remaining = list(theory_sessions)
-    for slot_idx in theory_slots:
+    for prog in programs:
+        prog_courses = df_work[df_work["Program / Div"].astype(str).str.strip() == prog]
+        grid = {day: ["" for _ in TIME_SLOTS] for day in days}
         for day in days:
-            if not remaining:
-                break
-            if grid[day][slot_idx] == "":
-                pick = 0
-                for idx, cand in enumerate(remaining):
-                    if cand not in grid[day]:
-                        pick = idx
+            grid[day][2] = "Break"
+
+        lab_courses = []
+        theory_sessions = []
+
+        for _, row in prog_courses.iterrows():
+            label = str(row.get("Short Label") or row.get("Course Name") or "Course").strip()
+            theory_hrs = int(row.get("Theory Hrs", 0) or 0)
+            tut_hrs = int(row.get("Tutorial Hrs", 0) or 0)
+            prac_hrs = int(row.get("Practical Hrs", 0) or 0)
+            is_elec = bool(row.get("Is Elective", False))
+
+            # Collect 2-hour lab blocks
+            for _ in range(prac_hrs // 2):
+                lab_courses.append(label)
+            if prac_hrs % 2 == 1:
+                theory_sessions.append((f"{label} (Lab 1 hr)", False, label))
+
+            # Collect 1-hour theory & tutorial sessions
+            if is_elec and "/" in label:
+                parts = [p.strip() for p in label.split("/") if p.strip()]
+                for _ in range(theory_hrs + tut_hrs):
+                    theory_sessions.append((label, True, " / ".join(parts[:2])))
+            else:
+                for _ in range(theory_hrs + tut_hrs):
+                    theory_sessions.append((label, False, label))
+
+        # Build parallel lab batch tuples
+        lab_blocks = []
+        i = 0
+        while i < len(lab_courses):
+            c1 = lab_courses[i]
+            if i + 1 < len(lab_courses) and len(batches) >= 3:
+                c2 = lab_courses[i + 1]
+                lab_blocks.append((c1, c2, f"{c1} ({batches[0]}/{batches[1]})", f"{c2} ({batches[2]})"))
+                i += 2
+            else:
+                lab_blocks.append((c1, None, f"{c1} ({'/'.join(batches[:2])})", None))
+                i += 1
+
+        # 1. Place 2-hour lab blocks without lab or class conflicts
+        for block in lab_blocks:
+            c1, c2, lbl1, lbl2 = block
+            placed = False
+            for day in days:
+                for s1, s2 in lab_pairs:
+                    t1, t2 = TIME_SLOTS[s1], TIME_SLOTS[s2]
+                    if grid[day][s1] != "" or grid[day][s2] != "":
+                        continue
+                    if (day, t1, prog) in busy_classes or (day, t2, prog) in busy_classes:
+                        continue
+
+                    # Find free lab(s) for both consecutive hours
+                    free_labs = [
+                        lr for lr in lab_rooms
+                        if (day, t1, lr) not in busy_labs and (day, t2, lr) not in busy_labs
+                    ]
+                    needed = 2 if c2 else 1
+                    if len(free_labs) >= needed:
+                        r1 = free_labs[0]
+                        if c2:
+                            r2 = free_labs[1]
+                            cell_text = f"{lbl1} {r1} / {lbl2} {r2}"
+                        else:
+                            cell_text = f"{lbl1} {r1}"
+
+                        grid[day][s1] = cell_text
+                        grid[day][s2] = cell_text
+
+                        busy_classes.add((day, t1, prog))
+                        busy_classes.add((day, t2, prog))
+                        busy_labs.add((day, t1, r1))
+                        busy_labs.add((day, t2, r1))
+
+                        for t_val in (t1, t2):
+                            pending_bookings.append({
+                                "academic_year": academic_year,
+                                "program_div": prog,
+                                "day": day,
+                                "time_slot": t_val,
+                                "room_or_lab": r1,
+                                "slot_type": "Lab",
+                                "subject": c1,
+                            })
+                        if c2:
+                            busy_labs.add((day, t1, r2))
+                            busy_labs.add((day, t2, r2))
+                            for t_val in (t1, t2):
+                                pending_bookings.append({
+                                    "academic_year": academic_year,
+                                    "program_div": prog,
+                                    "day": day,
+                                    "time_slot": t_val,
+                                    "room_or_lab": r2,
+                                    "slot_type": "Lab",
+                                    "subject": c2,
+                                })
+                        placed = True
                         break
-                grid[day][slot_idx] = remaining.pop(pick)
+                if placed:
+                    break
+            if not placed:
+                unplaced_warnings.append(f"[{prog}] Could not place 2-hr Lab block: {lbl1}" + (f" / {lbl2}" if lbl2 else ""))
 
-    df = pd.DataFrame({"Period No.": [1, 2, "-", 3, 4, 5, 6, 7], "Time": time_slots})
-    for day in days:
-        df[day] = grid[day]
-    return df
+        # 2. Place 1-hour theory/tutorial sessions without room or class conflicts
+        remaining = list(theory_sessions)
+        for slot_idx in theory_slot_order:
+            t_val = TIME_SLOTS[slot_idx]
+            for day in days:
+                if not remaining:
+                    break
+                if grid[day][slot_idx] != "":
+                    continue
+                if (day, t_val, prog) in busy_classes:
+                    continue
+
+                free_rooms = [rm for rm in theory_rooms if (day, t_val, rm) not in busy_rooms]
+                if not free_rooms:
+                    continue
+
+                # Prefer a subject not already scheduled on the same day
+                pick_idx = 0
+                for idx, (cand_lbl, _, _) in enumerate(remaining):
+                    if all(cand_lbl not in cell for cell in grid[day]):
+                        pick_idx = idx
+                        break
+
+                lbl, is_elec, raw_name = remaining[pick_idx]
+                if is_elec and "/" in raw_name:
+                    parts = [p.strip() for p in raw_name.split("/") if p.strip()]
+                    if len(free_rooms) >= 2:
+                        r1, r2 = free_rooms[0], free_rooms[1]
+                        grid[day][slot_idx] = f"{parts[0]} {r1} / {parts[1]} {r2}"
+                        busy_rooms.add((day, t_val, r1))
+                        busy_rooms.add((day, t_val, r2))
+                        busy_classes.add((day, t_val, prog))
+                        pending_bookings.append({
+                            "academic_year": academic_year, "program_div": prog,
+                            "day": day, "time_slot": t_val, "room_or_lab": r1,
+                            "slot_type": "Theory", "subject": parts[0],
+                        })
+                        pending_bookings.append({
+                            "academic_year": academic_year, "program_div": prog,
+                            "day": day, "time_slot": t_val, "room_or_lab": r2,
+                            "slot_type": "Theory", "subject": parts[1],
+                        })
+                        remaining.pop(pick_idx)
+                    else:
+                        continue
+                else:
+                    rm = free_rooms[0]
+                    grid[day][slot_idx] = f"{lbl} ({rm})"
+                    busy_rooms.add((day, t_val, rm))
+                    busy_classes.add((day, t_val, prog))
+                    pending_bookings.append({
+                        "academic_year": academic_year, "program_div": prog,
+                        "day": day, "time_slot": t_val, "room_or_lab": rm,
+                        "slot_type": "Theory", "subject": lbl,
+                    })
+                    remaining.pop(pick_idx)
+
+        for lbl, _, _ in remaining:
+            unplaced_warnings.append(f"[{prog}] Could not place 1-hr Theory/Tut: {lbl}")
+
+        df_prog = pd.DataFrame({"Period No.": PERIOD_NUMS, "Time": TIME_SLOTS})
+        for day in days:
+            df_prog[day] = grid[day]
+        timetables_by_program[prog] = df_prog
+
+    return timetables_by_program, pending_bookings, unplaced_warnings
 
 
-def export_despu_timetable_excel(
-    tt_df: pd.DataFrame,
-    academic_year: str = "2026-27",
+def generate_weekly_timetable(
+    courses_df: pd.DataFrame,
+    days: Optional[List[str]] = None,
+    batches: Optional[List[str]] = None,
+    theory_rooms: Optional[List[str]] = None,
+    lab_rooms: Optional[List[str]] = None,
     program_div: str = "MCA / A Sem-I",
-    classroom_lab: str = "New Bld 501 / 206 / 204 / 301",
-    wef_date: str = "01.07.2026",
-) -> bytes:
-    """Exports the timetable DataFrame into a DESPU ACAD/DI/19 formatted Excel workbook."""
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Class Time Table"
+    academic_year: str = "2026-27",
+    use_existing_bookings: bool = True,
+) -> pd.DataFrame:
+    """Backward-compatible wrapper for single-course generation."""
+    df_copy = courses_df.copy()
+    if "Program / Div" not in df_copy.columns:
+        df_copy["Program / Div"] = program_div
+    tt_map, _, _ = generate_multi_course_timetables(
+        courses_df=df_copy,
+        days=days,
+        batches=batches,
+        theory_rooms=theory_rooms,
+        lab_rooms=lab_rooms,
+        academic_year=academic_year,
+        use_existing_bookings=use_existing_bookings,
+    )
+    return next(iter(tt_map.values()))
 
+
+# ----------------------------------------------------
+# 4. DESPU ACAD/DI/19 EXCEL EXPORTERS
+# ----------------------------------------------------
+def _write_despu_sheet(
+    ws,
+    tt_df: pd.DataFrame,
+    academic_year: str,
+    program_div: str,
+    classroom_lab: str,
+    wef_date: str,
+) -> None:
     thin = Side(border_style="thin", color="000000")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -229,7 +526,6 @@ def export_despu_timetable_excel(
     header_font = Font(bold=True, size=12)
     break_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
     head_fill = PatternFill(start_color="DCE9E1", end_color="DCE9E1", fill_type="solid")
-    lab_fill = PatternFill(start_color="EEF6FF", end_color="EEF6FF", fill_type="solid")
 
     ws.merge_cells("A1:B1")
     ws["A1"] = f"Academic Year: {academic_year}"
@@ -268,8 +564,7 @@ def export_despu_timetable_excel(
         cell.border = border
 
     start_row = 6
-    rows_list = list(tt_df.itertuples(index=False))
-    for r_offset, row_vals in enumerate(rows_list):
+    for r_offset, row_vals in enumerate(tt_df.itertuples(index=False)):
         excel_r = start_row + r_offset
         is_break = str(row_vals[2]).strip().lower() == "break"
 
@@ -285,35 +580,53 @@ def export_despu_timetable_excel(
             ws.merge_cells(start_row=excel_r, start_column=3, end_row=excel_r, end_column=len(headers))
             ws.cell(row=excel_r, column=3, value="Break").alignment = center
 
-    # Vertically merge consecutive identical 2-hour lab blocks (Day columns = 3..len(headers))
-    for col_idx in range(3, len(headers) + 1):
-        r = start_row
-        end_row = start_row + len(rows_list) - 1
-        while r < end_row:
-            val_curr = str(ws.cell(row=r, column=col_idx).value or "").strip()
-            val_next = str(ws.cell(row=r + 1, column=col_idx).value or "").strip()
-            if val_curr and val_curr.lower() != "break" and val_curr == val_next:
-                ws.merge_cells(start_row=r, start_column=col_idx, end_row=r + 1, end_column=col_idx)
-                top_cell = ws.cell(row=r, column=col_idx)
-                top_cell.alignment = center
-                top_cell.fill = lab_fill
-                r += 2
-            else:
-                r += 1
-
-    # Wider columns and taller rows so nothing gets clipped
-    widths = [11, 20, 30, 30, 30, 30, 30, 30]
+    widths = [11, 20, 26, 26, 26, 26, 26, 26]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + i)].width = w
     for r in range(6, 14):
-        ws.row_dimensions[r].height = 48
+        ws.row_dimensions[r].height = 38
 
-    # Print cleanly on 1 Landscape A4 page
-    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
-    ws.page_setup.paperSize = ws.PAPERSIZE_A4
-    ws.sheet_properties.pageSetUpPr.fitToPage = True
-    ws.page_setup.fitToWidth = 1
-    ws.page_setup.fitToHeight = 1
+
+def export_despu_timetable_excel(
+    tt_df: pd.DataFrame,
+    academic_year: str = "2026-27",
+    program_div: str = "MCA / A Sem-I",
+    classroom_lab: str = "New Bld 501 / 206 / 204 / 301",
+    wef_date: str = "01.07.2026",
+) -> bytes:
+    """Exports a single timetable DataFrame into a DESPU ACAD/DI/19 formatted Excel workbook."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Class Time Table"
+    _write_despu_sheet(ws, tt_df, academic_year, program_div, classroom_lab, wef_date)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def export_multi_course_excel(
+    timetables_by_program: Dict[str, pd.DataFrame],
+    pending_bookings: Optional[List[Dict[str, Any]]] = None,
+    academic_year: str = "2026-27",
+    classroom_lab: str = "New Bld Rooms / Labs",
+    wef_date: str = "01.07.2026",
+) -> bytes:
+    """Exports multiple course timetables into one workbook (1 tab per course + Master Occupancy)."""
+    wb = Workbook()
+    first = True
+    for prog_name, tt_df in timetables_by_program.items():
+        safe_title = re.sub(r"[\[\]:*?/\\]", "_", prog_name)[:31] or "Course"
+        ws = wb.active if first else wb.create_sheet(title=safe_title)
+        ws.title = safe_title
+        first = False
+        _write_despu_sheet(ws, tt_df, academic_year, prog_name, classroom_lab, wef_date)
+
+    if pending_bookings:
+        ws_m = wb.create_sheet(title="Master_Occupancy")
+        cols = ["academic_year", "program_div", "day", "time_slot", "room_or_lab", "slot_type", "subject"]
+        ws_m.append(["Academic Year", "Program / Div", "Day", "Time Slot", "Room / Lab", "Type", "Subject"])
+        for b in pending_bookings:
+            ws_m.append([b.get(c, "") for c in cols])
 
     buf = io.BytesIO()
     wb.save(buf)
