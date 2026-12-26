@@ -1,4 +1,5 @@
 import os
+import re
 import pandas as pd
 import streamlit as st
 import timetable_generator as tg
@@ -26,7 +27,15 @@ def _init_session_state() -> None:
 
 def _logout() -> None:
     """Safely log out without clearing Streamlit's internal widget keys."""
-    for key in ["authenticated", "username", "assigned_course", "courses_df", "draft_timetable"]:
+    for key in [
+        "authenticated",
+        "username",
+        "assigned_course",
+        "courses_df",
+        "generated_tt_map",
+        "pending_tt_bookings",
+        "tt_unplaced_warnings",
+    ]:
         st.session_state.pop(key, None)
     st.session_state["authenticated"] = False
     st.rerun()
@@ -67,22 +76,40 @@ def render_dashboard() -> None:
 
     with tab_gen:
         st.markdown(
-            "Upload a **Curriculum Structure / Teaching Scheme image** (to auto-extract with Gemini Vision) "
-            "or an **Excel/CSV file** of courses, then generate and publish a DESPU ACAD/DI/19 timetable."
+            "Upload **one or multiple Curriculum Structure / Teaching Scheme images** "
+            "(to auto-extract with Gemini Vision) or an **Excel/CSV file** of courses, "
+            "then generate, lock, and publish conflict-free **DESPU ACAD/DI/19** timetables."
         )
 
-        with st.expander("🏫 Timetable Header & Room Settings", expanded=True):
+        # Show currently locked slots status
+        existing_bookings_df = tg.get_all_bookings_df()
+        locked_count = len(existing_bookings_df)
+        locked_progs = (
+            sorted(existing_bookings_df["Program / Div"].unique().tolist())
+            if not existing_bookings_df.empty
+            else []
+        )
+        if locked_count > 0:
+            st.info(
+                f"📌 **{locked_count} room/lab slots currently locked** across **{len(locked_progs)} course(s)**: "
+                + ", ".join(locked_progs)
+                + ". New timetables will automatically avoid these rooms & labs."
+            )
+        else:
+            st.caption("No room/lab slots are currently locked in `timetable_bookings.db`.")
+
+        with st.expander("🏫 Timetable Header & Shared Room/Lab Settings", expanded=True):
             c1, c2, c3, c4 = st.columns(4)
             with c1:
                 academic_year = st.text_input("Academic Year", value="2026-27", key="ay_input")
             with c2:
-                program_div = st.text_input("Class & Div.", value="MCA / A Sem-I", key="div_input")
+                default_div = st.text_input("Default Class & Div. (for CSV/Excel)", value="MCA / A Sem-I", key="div_input")
             with c3:
                 wef_date = st.text_input("w.e.f. Date", value="01.07.2026", key="wef_input")
             with c4:
                 classroom_lab = st.text_input(
-                    "Classroom / Lab Label",
-                    value="New Bld 501 / 206 / 204 / 301",
+                    "Classroom / Lab Label (Header Text)",
+                    value="New Bld 501 / 402 / Labs 206 / 204 / 301",
                     key="room_label_input",
                 )
 
@@ -93,11 +120,15 @@ def render_dashboard() -> None:
                 )
             with r2:
                 theory_rooms_str = st.text_input(
-                    "Theory Rooms", value="501, 402", key="theory_rooms_input"
+                    "Theory Rooms (comma-separated, unlimited)",
+                    value="501, 502, 401, 402",
+                    key="theory_rooms_input",
                 )
             with r3:
                 lab_rooms_str = st.text_input(
-                    "Lab Rooms", value="206, 204, 301", key="lab_rooms_input"
+                    "Lab Rooms (comma-separated, unlimited)",
+                    value="206, 204, 301, 302",
+                    key="lab_rooms_input",
                 )
 
             days = st.multiselect(
@@ -109,52 +140,100 @@ def render_dashboard() -> None:
 
         st.divider()
 
-        uploaded_file = st.file_uploader(
-            "Upload Curriculum / Teaching Scheme (PNG, JPG, CSV, or XLSX)",
+        st.subheader("1️⃣ Upload Curriculum / Teaching Scheme (Batch Images or Excel/CSV)")
+        uploaded_files = st.file_uploader(
+            "Upload 1 or more Curriculum Images (PNG, JPG) or Excel/CSV files:",
             type=["png", "jpg", "jpeg", "csv", "xlsx"],
-            key="curriculum_uploader",
+            accept_multiple_files=True,
+            key="curriculum_batch_uploader",
         )
 
-        if uploaded_file is not None:
-            ext = uploaded_file.name.split(".")[-1].lower()
-            if ext in ["png", "jpg", "jpeg"]:
-                st.image(uploaded_file, caption="Uploaded Curriculum Image", width=450)
-                if st.button(
-                    "🔍 Extract Courses with Gemini Vision",
-                    type="primary",
-                    key="extract_btn",
-                ):
-                    api_key = st.secrets.get("GEMINI_API_KEY", "")
-                    if not api_key or api_key == "your-gemini-api-key-here":
-                        st.error("Please add your real GEMINI_API_KEY in `.streamlit/secrets.toml`.")
-                    else:
-                        with st.spinner("Reading curriculum image with Gemini Vision..."):
-                            try:
-                                extracted = tg.extract_curriculum_from_image(
-                                    uploaded_file.getvalue(), api_key
+        if uploaded_files:
+            img_files = [
+                f for f in uploaded_files if f.name.split(".")[-1].lower() in ["png", "jpg", "jpeg"]
+            ]
+            data_files = [
+                f for f in uploaded_files if f.name.split(".")[-1].lower() in ["csv", "xlsx"]
+            ]
+
+            col_ex1, col_ex2 = st.columns(2)
+
+            if img_files:
+                with col_ex1:
+                    if st.button(
+                        f"🔍 Extract Courses from {len(img_files)} Image(s) with Gemini Vision",
+                        type="primary",
+                        use_container_width=True,
+                        key="extract_batch_btn",
+                    ):
+                        api_key = st.secrets.get("GEMINI_API_KEY", "")
+                        if not api_key or api_key == "your-gemini-api-key-here":
+                            st.error("Please add your real GEMINI_API_KEY in `.streamlit/secrets.toml`.")
+                        else:
+                            all_rows = []
+                            errors = []
+                            progress = st.progress(0, text="Starting curriculum extraction...")
+
+                            for idx, up_file in enumerate(img_files):
+                                progress.progress(
+                                    idx / len(img_files),
+                                    text=f"Extracting ({idx + 1}/{len(img_files)}): {up_file.name}...",
                                 )
-                                courses = extracted.get("courses", [])
-                                st.session_state["courses_df"] = pd.DataFrame(courses)
+                                try:
+                                    extracted = tg.extract_curriculum_from_image(
+                                        up_file.getvalue(), api_key
+                                    )
+                                    prog_tag = (
+                                        f"{extracted.get('program', 'Course')} "
+                                        f"{extracted.get('class_year', '')} Sem-{extracted.get('semester', '')}"
+                                    ).strip()
+                                    if not prog_tag:
+                                        prog_tag = up_file.name.rsplit(".", 1)[0]
+
+                                    for c_row in extracted.get("courses", []):
+                                        c_row["Program / Div"] = prog_tag
+                                        all_rows.append(c_row)
+                                except Exception as e:
+                                    errors.append(f"{up_file.name}: {e}")
+
+                            progress.progress(1.0, text="Extraction complete!")
+
+                            if all_rows:
+                                st.session_state["courses_df"] = pd.DataFrame(all_rows)
                                 st.success(
-                                    f"Extracted {len(courses)} courses! Review/edit below before generating."
+                                    f"✅ Extracted {len(all_rows)} course rows from {len(img_files) - len(errors)} image(s)!"
                                 )
+                            if errors:
+                                st.warning("Some images could not be extracted:\n- " + "\n- ".join(errors))
+
+            if data_files:
+                with col_ex2:
+                    if st.button(
+                        f"📂 Load Courses from {len(data_files)} Excel/CSV File(s)",
+                        type="primary",
+                        use_container_width=True,
+                        key="load_files_btn",
+                    ):
+                        frames = []
+                        for df_file in data_files:
+                            try:
+                                ext = df_file.name.split(".")[-1].lower()
+                                df_in = (
+                                    pd.read_csv(df_file)
+                                    if ext == "csv"
+                                    else pd.read_excel(df_file)
+                                )
+                                if "Program / Div" not in df_in.columns:
+                                    df_in["Program / Div"] = default_div
+                                frames.append(df_in)
                             except Exception as e:
-                                st.error(f"Extraction failed: {e}")
-            else:
-                if st.button("📂 Load Courses from File", type="primary", key="load_file_btn"):
-                    try:
-                        df_in = (
-                            pd.read_csv(uploaded_file)
-                            if ext == "csv"
-                            else pd.read_excel(uploaded_file)
-                        )
-                        st.session_state["courses_df"] = df_in
-                        st.success(f"Loaded {len(df_in)} rows from {uploaded_file.name}.")
-                    except Exception as e:
-                        st.error(f"Could not read file: {e}")
+                                st.error(f"Could not read {df_file.name}: {e}")
+                        if frames:
+                            st.session_state["courses_df"] = pd.concat(frames, ignore_index=True)
+                            st.success(f"Loaded {len(st.session_state['courses_df'])} total course rows.")
 
         if "courses_df" in st.session_state and not st.session_state["courses_df"].empty:
-            st.subheader("1️⃣ Review / Edit Extracted Courses")
+            st.subheader("2️⃣ Review & Edit Extracted Courses")
             edited_courses = st.data_editor(
                 st.session_state["courses_df"],
                 num_rows="dynamic",
@@ -163,89 +242,166 @@ def render_dashboard() -> None:
             )
             st.session_state["courses_df"] = edited_courses
 
-            if st.button("⚡ Generate Weekly Timetable", type="primary", key="generate_btn"):
-                with st.spinner("Building conflict-free timetable..."):
+            use_saved = st.checkbox(
+                "Avoid rooms & labs already locked in database (`timetable_bookings.db`)",
+                value=True,
+                key="solo_use_saved_bookings",
+            )
+
+            if st.button(
+                "⚡ Generate Conflict-Free Master Timetable",
+                type="primary",
+                use_container_width=True,
+                key="generate_master_btn",
+            ):
+                with st.spinner("Building conflict-free timetables..."):
                     try:
                         batches = [b.strip() for b in batches_str.split(",") if b.strip()]
                         theory_rooms = [r.strip() for r in theory_rooms_str.split(",") if r.strip()]
                         lab_rooms = [r.strip() for r in lab_rooms_str.split(",") if r.strip()]
 
-                        tt_df = tg.generate_weekly_timetable(
+                        tt_map, pending_bookings, warnings = tg.generate_multi_course_timetables(
                             courses_df=edited_courses,
                             days=days,
                             batches=batches,
                             theory_rooms=theory_rooms,
                             lab_rooms=lab_rooms,
+                            academic_year=academic_year,
+                            use_existing_bookings=use_saved,
                         )
-                        st.session_state["draft_timetable"] = tt_df
-                        st.success("Timetable generated!")
+                        st.session_state["generated_tt_map"] = tt_map
+                        st.session_state["pending_tt_bookings"] = pending_bookings
+                        st.session_state["tt_unplaced_warnings"] = warnings
+                        st.success(f"Generated conflict-free timetable(s) for {len(tt_map)} program(s)!")
                     except Exception as e:
                         st.error(f"Generation error: {e}")
 
-        if "draft_timetable" in st.session_state:
-            st.subheader("2️⃣ Preview Generated Timetable")
-            df_draft = st.session_state["draft_timetable"]
-            st.dataframe(df_draft, use_container_width=True)
+        if "generated_tt_map" in st.session_state and st.session_state["generated_tt_map"]:
+            st.divider()
+            st.subheader("3️⃣ Preview Generated Timetables (DESPU — ACAD/DI/19)")
 
-            excel_bytes = tg.export_despu_timetable_excel(
-                tt_df=df_draft,
+            tt_map = st.session_state["generated_tt_map"]
+            pending_bookings = st.session_state.get("pending_tt_bookings", [])
+            unplaced = st.session_state.get("tt_unplaced_warnings", [])
+
+            if unplaced:
+                st.warning(
+                    f"⚠️ {len(unplaced)} session(s) could not be placed (not enough free rooms/labs/slots):\n"
+                    + "\n".join(f"- {w}" for w in unplaced)
+                )
+
+            tt_tabs = st.tabs(list(tt_map.keys()))
+            for tab, (prog_name, df_prog) in zip(tt_tabs, tt_map.items()):
+                with tab:
+                    st.dataframe(df_prog, use_container_width=True, hide_index=True)
+
+            excel_bytes = tg.export_multi_course_excel(
+                timetables_by_program=tt_map,
+                pending_bookings=pending_bookings,
                 academic_year=academic_year,
-                program_div=program_div,
                 classroom_lab=classroom_lab,
                 wef_date=wef_date,
             )
 
-            col_pub, col_dl = st.columns(2)
+            col_pub, col_dl, col_lock = st.columns(3)
             with col_pub:
                 if st.button(
                     "✅ Publish to All Faculty",
-                    type="primary",
                     use_container_width=True,
                     key="publish_btn",
                 ):
-                    df_draft.to_excel(SAVED_TIMETABLE_PATH, index=False)
-                    st.success(
-                        "Published! All faculty can now view it in the Published Timetable tab."
-                    )
+                    with pd.ExcelWriter(SAVED_TIMETABLE_PATH, engine="openpyxl") as writer:
+                        for prog_name, df_prog in tt_map.items():
+                            safe_sheet = re.sub(r"[\[\]:*?/\\]", "_", prog_name)[:31] or "Course"
+                            df_prog.to_excel(writer, sheet_name=safe_sheet, index=False)
+                    st.success("Published! All faculty can view it in the **Published Timetable** tab.")
             with col_dl:
                 st.download_button(
-                    label="📥 Download DESPU ACAD/DI/19 Excel (.xlsx)",
+                    label="📥 Download Master Excel (.xlsx)",
                     data=excel_bytes,
-                    file_name=f"{program_div.replace('/', '_').replace(' ', '_')}_Timetable.xlsx",
+                    file_name="DESPU_Master_Timetable_ACAD_DI_19.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
-                    key="download_draft_btn",
+                    key="download_master_btn",
                 )
+            with col_lock:
+                if st.button(
+                    "🔒 Lock & Save Bookings",
+                    type="primary",
+                    use_container_width=True,
+                    key="lock_bookings_btn",
+                ):
+                    saved_n = tg.save_bookings_to_sqlite(pending_bookings)
+                    st.success(
+                        f"✅ Locked {saved_n} room/lab slots! Future batches will avoid these bookings."
+                    )
+                    st.rerun()
+
+        st.divider()
+        with st.expander("🗑️ Manage / Reset Saved Semester Bookings"):
+            if not existing_bookings_df.empty:
+                st.dataframe(existing_bookings_df, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No saved bookings yet.")
+
+            d_col1, d_col2 = st.columns(2)
+            with d_col1:
+                if locked_progs:
+                    del_target = st.selectbox(
+                        "Select one course to unlock/delete:",
+                        locked_progs,
+                        key="solo_sel_del_prog",
+                    )
+                    if st.button("Delete Selected Course", key="solo_btn_del_one_prog"):
+                        deleted = tg.delete_program_bookings(del_target)
+                        st.success(f"Removed {deleted} locked slots for '{del_target}'.")
+                        st.rerun()
+            with d_col2:
+                confirm_wipe = st.checkbox(
+                    "I confirm I want to clear ALL saved timetable bookings",
+                    key="solo_chk_confirm_wipe",
+                )
+                if st.button(
+                    "🗑️ Reset All Bookings (New Semester / Year)",
+                    disabled=not confirm_wipe,
+                    key="solo_btn_wipe_all",
+                ):
+                    tg.clear_all_bookings()
+                    st.success("All saved bookings cleared. Ready for the new semester!")
+                    st.rerun()
 
     with tab_view:
-        st.subheader("Published Timetable")
+        st.subheader("Published Timetables")
         if os.path.exists(SAVED_TIMETABLE_PATH):
-            df_pub = pd.read_excel(SAVED_TIMETABLE_PATH)
-
+            all_sheets = pd.read_excel(SAVED_TIMETABLE_PATH, sheet_name=None)
             default_filter = st.session_state.get("assigned_course", "")
             search = st.text_input(
                 "Filter by subject / faculty / room (optional)",
                 value=default_filter,
                 key="pub_search_input",
             )
-            if search:
-                mask = df_pub.apply(
-                    lambda row: row.astype(str).str.contains(search, case=False).any(), axis=1
+
+            pub_tabs = st.tabs(list(all_sheets.keys()))
+            for tab, (sheet_name, df_pub) in zip(pub_tabs, all_sheets.items()):
+                with tab:
+                    if search:
+                        mask = df_pub.apply(
+                            lambda row: row.astype(str).str.contains(search, case=False).any(),
+                            axis=1,
+                        )
+                        df_display = df_pub[mask]
+                    else:
+                        df_display = df_pub
+                    st.dataframe(df_display, use_container_width=True, hide_index=True)
+
+            with open(SAVED_TIMETABLE_PATH, "rb") as f:
+                st.download_button(
+                    label="📥 Download Published Timetable (.xlsx)",
+                    data=f.read(),
+                    file_name="DESPU_Published_Timetable.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="download_pub_btn",
                 )
-                df_display = df_pub[mask]
-            else:
-                df_display = df_pub
-
-            st.dataframe(df_display, use_container_width=True)
-
-            excel_pub_bytes = tg.export_despu_timetable_excel(tt_df=df_pub)
-            st.download_button(
-                label="📥 Download Published Timetable (.xlsx)",
-                data=excel_pub_bytes,
-                file_name="DESPU_Published_Timetable.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="download_pub_btn",
-            )
         else:
             st.info(
                 "No timetable has been published yet. Go to the **Generate Timetable** tab to create and publish one."
