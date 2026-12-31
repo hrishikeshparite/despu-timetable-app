@@ -41,6 +41,76 @@ def _logout() -> None:
     st.rerun()
 
 
+def render_merged_timetable_html(df: pd.DataFrame) -> None:
+    """Renders the timetable DataFrame as an HTML table with vertically merged 2-hour practicals."""
+    cols = list(df.columns)
+    day_cols = cols[2:]  # Skip 'Period No.' and 'Time'
+    n_rows = len(df)
+
+    # Pre-calculate vertical rowspans for consecutive identical day cells
+    skip = set()
+    spans = {}
+    for c_name in day_cols:
+        r = 0
+        while r < n_rows:
+            val = str(df.iloc[r][c_name] if pd.notna(df.iloc[r][c_name]) else "").strip()
+            if val and val.lower() != "break":
+                end_r = r
+                while (
+                    end_r + 1 < n_rows
+                    and str(df.iloc[end_r + 1][c_name] if pd.notna(df.iloc[end_r + 1][c_name]) else "").strip() == val
+                ):
+                    end_r += 1
+                if end_r > r:
+                    spans[(r, c_name)] = end_r - r + 1
+                    for k in range(r + 1, end_r + 1):
+                        skip.add((k, c_name))
+                r = end_r + 1
+            else:
+                r += 1
+
+    html = [
+        '<div style="overflow-x:auto; margin-bottom:16px;">',
+        '<table style="width:100%; border-collapse:collapse; font-size:13px; text-align:center; background:#ffffff; color:#0f172a;">',
+        '<thead><tr>',
+    ]
+    for col in cols:
+        html.append(
+            f'<th style="border:1px solid #cbd5e1; background:#dce9e1; padding:8px; font-weight:700;">{col}</th>'
+        )
+    html.append('</tr></thead><tbody>')
+
+    for r in range(n_rows):
+        html.append('<tr>')
+        period_val = df.iloc[r][cols[0]]
+        time_val = df.iloc[r][cols[1]]
+        is_break = str(df.iloc[r][day_cols[0]]).strip().lower() == "break"
+
+        html.append(f'<td style="border:1px solid #cbd5e1; padding:8px; font-weight:600;">{period_val}</td>')
+        html.append(f'<td style="border:1px solid #cbd5e1; padding:8px; white-space:nowrap;">{time_val}</td>')
+
+        if is_break:
+            html.append(
+                f'<td colspan="{len(day_cols)}" style="border:1px solid #cbd5e1; padding:8px; '
+                f'background:#f1f5f9; font-weight:700; letter-spacing:0.06em;">BREAK</td>'
+            )
+        else:
+            for c_name in day_cols:
+                if (r, c_name) in skip:
+                    continue
+                val = str(df.iloc[r][c_name] if pd.notna(df.iloc[r][c_name]) else "").strip()
+                rowspan = spans.get((r, c_name), 1)
+                rs_attr = f' rowspan="{rowspan}"' if rowspan > 1 else ""
+                bg = "background:#f0fdf4;" if rowspan > 1 else ""
+                html.append(
+                    f'<td{rs_attr} style="border:1px solid #cbd5e1; padding:8px; vertical-align:middle; {bg}">{val}</td>'
+                )
+        html.append('</tr>')
+
+    html.append('</tbody></table></div>')
+    st.markdown("".join(html), unsafe_allow_html=True)
+
+
 def render_login() -> None:
     st.title("📅 DESPU Timetable Portal")
     st.caption("Faculty Sign In")
@@ -293,7 +363,7 @@ def render_dashboard() -> None:
             tt_tabs = st.tabs(list(tt_map.keys()))
             for tab, (prog_name, df_prog) in zip(tt_tabs, tt_map.items()):
                 with tab:
-                    st.dataframe(df_prog, use_container_width=True, hide_index=True)
+                    render_merged_timetable_html(df_prog)
 
             excel_bytes = tg.export_multi_course_excel(
                 timetables_by_program=tt_map,
@@ -392,7 +462,7 @@ def render_dashboard() -> None:
                         df_display = df_pub[mask]
                     else:
                         df_display = df_pub
-                    st.dataframe(df_display, use_container_width=True, hide_index=True)
+                    render_merged_timetable_html(df_display)
 
             with open(SAVED_TIMETABLE_PATH, "rb") as f:
                 st.download_button(

@@ -564,7 +564,8 @@ def _write_despu_sheet(
         cell.border = border
 
     start_row = 6
-    for r_offset, row_vals in enumerate(tt_df.itertuples(index=False)):
+    rows_list = list(tt_df.itertuples(index=False))
+    for r_offset, row_vals in enumerate(rows_list):
         excel_r = start_row + r_offset
         is_break = str(row_vals[2]).strip().lower() == "break"
 
@@ -580,10 +581,36 @@ def _write_despu_sheet(
             ws.merge_cells(start_row=excel_r, start_column=3, end_row=excel_r, end_column=len(headers))
             ws.cell(row=excel_r, column=3, value="Break").alignment = center
 
+    # Vertically merge consecutive 2-hour practical cells in the same day column
+    num_rows = len(rows_list)
+    for c_idx in range(3, len(headers) + 1):  # Skip Period No. (1) and Time (2)
+        r = 0
+        while r < num_rows:
+            val = str(rows_list[r][c_idx - 1] or "").strip()
+            if val and val.lower() != "break":
+                end_r = r
+                while (
+                    end_r + 1 < num_rows
+                    and str(rows_list[end_r + 1][c_idx - 1] or "").strip() == val
+                ):
+                    end_r += 1
+                if end_r > r:
+                    ws.merge_cells(
+                        start_row=start_row + r,
+                        start_column=c_idx,
+                        end_row=start_row + end_r,
+                        end_column=c_idx,
+                    )
+                    merged_cell = ws.cell(row=start_row + r, column=c_idx)
+                    merged_cell.alignment = center
+                r = end_r + 1
+            else:
+                r += 1
+
     widths = [11, 20, 26, 26, 26, 26, 26, 26]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + i)].width = w
-    for r in range(6, 14):
+    for r in range(6, 6 + num_rows):
         ws.row_dimensions[r].height = 38
 
 
