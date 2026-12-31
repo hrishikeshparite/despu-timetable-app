@@ -12,6 +12,19 @@ st.set_page_config(
 
 SAVED_TIMETABLE_PATH = "published_timetable.xlsx"
 
+CLASSROOM_OPTIONS = [
+    "101", "102", "103", "104", "105", "106",
+    "201", "202", "203", "204", "205", "206",
+    "301", "302", "303", "304", "305", "306",
+    "401", "402", "403", "404", "405", "406",
+    "501", "502", "503", "504", "505", "506",
+]
+
+LAB_OPTIONS = [
+    "202", "203", "204", "205", "206",
+    "301", "302", "303", "304",
+]
+
 
 def _init_session_state() -> None:
     """Ensure required session keys always exist with safe defaults."""
@@ -169,19 +182,13 @@ def render_dashboard() -> None:
             st.caption("No room/lab slots are currently locked in `timetable_bookings.db`.")
 
         with st.expander("🏫 Timetable Header & Shared Room/Lab Settings", expanded=True):
-            c1, c2, c3, c4 = st.columns(4)
+            c1, c2, c3 = st.columns(3)
             with c1:
                 academic_year = st.text_input("Academic Year", value="2026-27", key="ay_input")
             with c2:
                 default_div = st.text_input("Default Class & Div. (for CSV/Excel)", value="MCA / A Sem-I", key="div_input")
             with c3:
                 wef_date = st.text_input("w.e.f. Date", value="01.07.2026", key="wef_input")
-            with c4:
-                classroom_lab = st.text_input(
-                    "Classroom / Lab Label (Header Text)",
-                    value="New Bld 501 / 402 / Labs 206 / 204 / 301",
-                    key="room_label_input",
-                )
 
             r1, r2, r3 = st.columns(3)
             with r1:
@@ -189,17 +196,31 @@ def render_dashboard() -> None:
                     "Batches (comma-separated)", value="B1, B2, B3", key="batches_input"
                 )
             with r2:
-                theory_rooms_str = st.text_input(
-                    "Theory Rooms (comma-separated, unlimited)",
-                    value="501, 502, 401, 402",
-                    key="theory_rooms_input",
+                theory_rooms = st.multiselect(
+                    "Theory Rooms (select one or more)",
+                    options=CLASSROOM_OPTIONS,
+                    default=["501", "502", "401", "402"],
+                    key="theory_rooms_multiselect",
                 )
             with r3:
-                lab_rooms_str = st.text_input(
-                    "Lab Rooms (comma-separated, unlimited)",
-                    value="206, 204, 301, 302",
-                    key="lab_rooms_input",
+                lab_rooms = st.multiselect(
+                    "Lab Rooms (select one or more)",
+                    options=LAB_OPTIONS,
+                    default=["206", "204", "301", "302"],
+                    key="lab_rooms_multiselect",
                 )
+
+            # Auto-build Classroom / Lab Header Text from dropdown selections
+            rooms_part = " / ".join(theory_rooms) if theory_rooms else "-"
+            labs_part = " / ".join(lab_rooms) if lab_rooms else "-"
+            auto_header_label = f"New Bld {rooms_part} / Labs {labs_part}"
+
+            classroom_lab = st.text_input(
+                "Classroom / Lab Label (Auto-updated Header Text)",
+                value=auto_header_label,
+                disabled=True,
+                help="Updates automatically whenever you change Theory Rooms or Lab Rooms above.",
+            )
 
             days = st.multiselect(
                 "Working Days",
@@ -327,8 +348,6 @@ def render_dashboard() -> None:
                 with st.spinner("Building conflict-free timetables..."):
                     try:
                         batches = [b.strip() for b in batches_str.split(",") if b.strip()]
-                        theory_rooms = [r.strip() for r in theory_rooms_str.split(",") if r.strip()]
-                        lab_rooms = [r.strip() for r in lab_rooms_str.split(",") if r.strip()]
 
                         tt_map, pending_bookings, warnings = tg.generate_multi_course_timetables(
                             courses_df=edited_courses,
